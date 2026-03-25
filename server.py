@@ -17,6 +17,7 @@ from modules import validate as validate_module
 from modules import location as location_module
 from modules import leaderboard as leaderboard_module
 from modules import reliability as reliability_module
+from modules import stats_history as stats_history_module
 
 
 # ==========================================
@@ -35,13 +36,38 @@ if not os.path.exists(TEMPLATES_DIR):
 # ==========================================
 app = Sanic("UrDashboard")
 
+_stats_cache = {}
+_STATS_TTL = 15 * 60
+
+async def stats_background_refresh():
+    while True:
+        now = time.time()
+        next_ts = ((int(now) // _STATS_TTL) + 1) * _STATS_TTL
+        await asyncio.sleep(next_ts - now)
+        print(f"[Stats BG] Waking up, {len(_stats_cache)} token(s) in cache.")
+        for token in list(_stats_cache.keys()):
+            try:
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(None, stats_module.get_transfer_stats, token)
+                if result.get("valid"):
+                    network_name = _stats_cache.get(token, {}).get("network_name", "Unknown")
+                    _stats_cache[token] = {"data": result, "timestamp": time.time(), "network_name": network_name}
+                    ts = int(time.time() * 1000)
+                    stats_history_module.save_record(ts, network_name, result.get("paid", 0), result.get("unpaid", 0))
+                    stats_history_module.cleanup_old_records()
+                print(f"[Stats BG] Refreshed {len(_stats_cache)} token(s).")
+            except Exception as e:
+                print(f"[Stats BG] Refresh failed: {e}")
+
 
 @app.before_server_start
 async def start_scheduler(app):
     """Starts background tasks for health and location modules."""
     # Start tasks without awaiting them to prevent blocking server startup
+    stats_history_module.init_db()
     app.ctx.health_task = asyncio.create_task(health_module.run_scheduler())
     app.ctx.location_task = asyncio.create_task(location_module.start_background_task())
+    app.ctx.stats_task = asyncio.create_task(stats_background_refresh())
 
 
 # ==========================================
@@ -276,7 +302,15 @@ class ApiHandlers:
             return errorManager.handle_error(
                 request, "No token provided", status_code=400
             )
-        result = stats_module.get_transfer_stats(token)
+        cached = _stats_cache.get(token)
+        if cached and (time.time() - cached["timestamp"]) < _STATS_TTL:
+            return response.json(cached["data"])
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, stats_module.get_transfer_stats, token)
+        if result.get("valid"):
+            user_result = await loop.run_in_executor(None, user_module.get_user_data, token)
+            network_name = user_result.get("network_name", "Unknown") if user_result.get("valid") else "Unknown"
+            _stats_cache[token] = {"data": result, "timestamp": time.time(), "network_name": network_name}
         if not result.get("valid") and result.get("reason"):
             return errorManager.handle_error(
                 request, result.get("reason"), status_code=400
@@ -369,6 +403,38 @@ class ApiHandlers:
         )
 
     @staticmethod
+    async def stats_history_import(request):
+        """API endpoint to import localStorage history into server DB."""
+        token = request.json.get("token")
+        records = request.json.get("records", [])
+        if not token or not records:
+            return errorManager.handle_error(request, "No token or records provided", status_code=400)
+        imported = 0
+        for r in records:
+            try:
+                stats_history_module.save_record(
+                    r.get("timestamp"),
+                    r.get("network_name", "Unknown"),
+                    r.get("raw_paid", 0),
+                    r.get("raw_unpaid", 0)
+                )
+                imported += 1
+            except Exception:
+                pass
+        return response.json({"valid": True, "imported": imported})
+
+    @staticmethod
+    async def stats_history(request):
+        """API endpoint for stats history."""
+        token = request.json.get("token")
+        network_name = request.json.get("network_name")
+        if not token or not network_name:
+            return errorManager.handle_error(request, "No token or network_name provided", status_code=400)
+        cutoff = int((time.time() - (30 * 24 * 60 * 60)) * 1000)
+        data = stats_history_module.get_history(network_name, since=cutoff)
+        return response.json({"valid": True, "history": data})
+
+    @staticmethod
     async def health(request):
         """API endpoint for system health checks."""
         cutoff = int((time.time() - (14 * 24 * 60 * 60)) * 1000)
@@ -425,6 +491,8 @@ app.add_route(
     name="api_leaderboard",
 )
 app.add_route(ApiHandlers.health, "/api/health", methods=["GET"], name="api_health")
+app.add_route(ApiHandlers.stats_history, "/api/stats-history", methods=["POST"], name="api_stats_history")
+app.add_route(ApiHandlers.stats_history_import, "/api/stats-history/import", methods=["POST"], name="api_stats_history_import")
 
 
 # ==========================================

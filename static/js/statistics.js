@@ -19,6 +19,28 @@ const StatisticsManager = {
     /**
      * Initializes the statistics module, checks authentication, and starts data fetching.
      */
+    migrateLocalStorage: async function() {
+        const migrated = localStorage.getItem("stats_migrated_to_server");
+        if (migrated) return;
+        const networkName = localStorage.getItem("network_name") || "Unknown Network";
+        const local = this.getLocalStorageStats(networkName);
+        if (!local || local.length === 0) return;
+        const jwt = localStorage.getItem("by_jwt") || localStorage.getItem("jwt");
+        try {
+            const resp = await fetch("/api/stats-history/import", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ token: jwt, records: local })
+            });
+            const data = await resp.json();
+            if (data.valid) {
+                localStorage.setItem("stats_migrated_to_server", "1");
+                console.log(`[Statistics] Migrated ${data.imported} records to server.`);
+            }
+        } catch (e) {
+            console.error("[Statistics] Migration failed", e);
+        }
+    },
     init: async function() {
         const jwt = localStorage.getItem("by_jwt") || localStorage.getItem("jwt");
         if (!jwt) {
@@ -27,6 +49,7 @@ const StatisticsManager = {
         }
 
         console.log("[Statistics] Initializing Statistics Manager...");
+        await this.migrateLocalStorage();
 
         // Fetch initial statistics
         this.fetchStats(jwt).then(() => {
@@ -127,21 +150,50 @@ const StatisticsManager = {
             // if (storedStats.length > 1000) storedStats = storedStats.slice(-1000);
 
             localStorage.setItem("data_statistics", JSON.stringify(storedStats));
-            console.log("[Statistics] Stats saved to local storage.");
+            console.log("[Statistics] Server handles history persistence.");
             
         } catch (err) {
             console.error("[Statistics] Error saving stats to local storage:", err);
         }
     },
 
-    getLocalStats: function() {
+    getLocalStorageStats: function(networkName) {
         try {
-            const data = localStorage.getItem("data_statistics");
-            if (!data) return [];
-            return JSON.parse(data);
+            const local = localStorage.getItem("data_statistics");
+            if (!local) return [];
+            const parsed = JSON.parse(local);
+            return parsed
+                .filter(item => item.network_name === networkName)
+                .map(item => ({
+                    timestamp: item.timestamp,
+                    network_name: item.network_name,
+                    raw_paid: item.raw_paid || 0,
+                    raw_unpaid: item.raw_unpaid || 0
+                }));
         } catch (e) {
-            console.error("[Statistics] Failed to parse local stats", e);
+            console.error("[Statistics] Failed to read localStorage", e);
             return [];
+        }
+    },
+    getServerStats: async function() {
+        const jwt = localStorage.getItem("by_jwt") || localStorage.getItem("jwt");
+        const networkName = localStorage.getItem("network_name") || "Unknown Network";
+        try {
+            const resp = await fetch("/api/stats-history", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ token: jwt, network_name: networkName })
+            });
+            const data = await resp.json();
+            if (data.valid && data.history && data.history.length > 0) {
+                return data.history;
+            }
+            // Fall back to localStorage if server has no history yet
+            console.log("[Statistics] Server history empty, falling back to localStorage.");
+            return this.getLocalStorageStats(networkName);
+        } catch (e) {
+            console.error("[Statistics] Failed to fetch server stats history", e);
+            return this.getLocalStorageStats(networkName);
         }
     },
 
@@ -173,7 +225,7 @@ const StatisticsManager = {
      * Renders statistics data into the UI.
      * @param {Object} data - The statistics data object.
      */
-    renderStats: function(data) {
+    renderStats: async function(data) {
         const container = document.getElementById("stats-display");
         
         // Data comes as raw bytes now.
@@ -236,11 +288,11 @@ const StatisticsManager = {
         `;
         
         // Retrieve real history from local storage
-        const allStats = this.getLocalStats();
+        const allStats = await this.getServerStats();
         const currentNetwork = localStorage.getItem("network_name") || "Unknown Network";
 
         // Filter by current network name to ensure multi-user isolation in the view
-        const localStats = allStats.filter(item => item.network_name === currentNetwork);
+        const localStats = allStats;
         
         // Map local storage format to chart format (GB)
         const chartData = localStats.map(item => ({
